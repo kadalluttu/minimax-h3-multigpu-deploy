@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MiniMax-H3 Unified GUI</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; background: #f5f5f7; }
+  h1 { color: #1d1d1f; margin-bottom: 8px; }
+  .subtitle { color: #6e6e73; margin-bottom: 30px; }
+  .card { background: white; border-radius: 16px; padding: 28px; box-shadow: 0 2px 12px rgba(0,0,0,0.08); margin-bottom: 24px; }
+  .form-group { margin-bottom: 18px; }
+  label { display: block; margin-bottom: 6px; font-weight: 600; color: #1d1d1f; font-size: 14px; }
+  input[type="text"], input[type="number"], select { width: 100%; padding: 10px 14px; border: 1px solid #d1d1d6; border-radius: 8px; font-size: 14px; background: #fff; }
+  input[type="text"]:focus, select:focus { outline: none; border-color: #007aff; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  button.btn-primary { background: #007aff; color: white; border: none; padding: 12px 28px; border-radius: 8px; font-size: 16px; font-weight: 600; cursor: pointer; width: 100%; }
+  button.btn-primary:disabled { background: #8eadc5; cursor: not-allowed; }
+  button.btn-primary:hover:not(:disabled) { background: #005ecb; }
+  .worker-status { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px; }
+  .worker-card { background: #f5f5f7; border-radius: 10px; padding: 14px; text-align: center; }
+  .worker-card h4 { margin: 0 0 6px 0; font-size: 13px; color: #1d1d1f; }
+  .worker-card .status { font-size: 12px; font-weight: 600; }
+  .status-healthy { color: #34c759; }
+  .status-unhealthy { color: #ff3b30; }
+  .job-result { margin-top: 20px; }
+  .job-result.hidden { display: none; }
+  .video-result { margin-top: 16px; }
+  video { width: 100%; border-radius: 10px; background: #000; }
+  .download-btn { display: inline-block; background: #007aff; color: white; padding: 10px 20px; border-radius: 8px; text-decoration: none; font-weight: 600; margin-top: 10px; }
+  .download-btn:hover { background: #005ecb; }
+  .spinner { display: none; width: 24px; height: 24px; border: 3px solid #e3e3e3; border-top: 3px solid #007aff; border-radius: 50%; animation: spin 1s linear infinite; margin: 16px auto; }
+  @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+  .alert { padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; font-size: 14px; }
+  .alert-error { background: #fff5f5; color: #c00; border: 1px solid #ffcccc; }
+  .alert-info { background: #e7f3ff; color: #0066cc; border: 1px solid #b3d9ff; }
+  .status-badge { display: inline-block; padding: 4px 10px; border-radius: 12px; font-size: 12px; font-weight: 600; }
+  .status-submitted { background: #e7f3ff; color: #0066cc; }
+  .status-rendering { background: #fff4e5; color: #9a6a00; }
+  .status-stitching { background: #e7f3ff; color: #0066cc; }
+  .status-done { background: #e7f7ea; color: #2f9e2f; }
+  .status-failed { background: #fff5f5; color: #c00; }
+</style>
+</head>
+<body>
+
+<h1>MiniMax-H3 Unified GUI</h1>
+<p class="subtitle">One video • 4 GPUs • Parallel processing • Single MP4 output</p>
+
+<div class="card">
+  <h3 style="margin-top:0">Worker Status</h3>
+  <div class="worker-status" id="workerStatus">
+    <div class="worker-card"><h4>GPU 0</h4><div class="status status-unhealthy" id="w0">Checking...</div></div>
+    <div class="worker-card"><h4>GPU 1</h4><div class="status status-unhealthy" id="w1">Checking...</div></div>
+    <div class="worker-card"><h4>GPU 2</h4><div class="status status-unhealthy" id="w2">Checking...</div></div>
+    <div class="worker-card"><h4>GPU 3</h4><div class="status status-unhealthy" id="w3">Checking...</div></div>
+  </div>
+</div>
+
+<div class="card">
+  <h3 style="margin-top:0">Create Video</h3>
+  <form id="createForm">
+    <div class="form-group">
+      <label for="prompt">Prompt</label>
+      <textarea id="prompt" rows="4" style="width:100%;padding:10px 14px;border:1px solid #d1d1d6;border-radius:8px;font-size:14px;" placeholder="A cinematic shot of a futuristic city skyline at sunset, golden hour lighting, highly detailed"></textarea>
+    </div>
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="variant">Model Variant</label>
+        <select id="variant">
+          <option value="pruned_int8_convrot">pruned_int8_convrot (recommended, ~41 GB VRAM)</option>
+          <option value="int8_convrot">int8_convrot (unpruned, ~43.4 GB VRAM)</option>
+          <option value="pruned_fp8_scaled">pruned_fp8_scaled (~40.3 GB VRAM)</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="steps">Steps</label>
+        <input type="number" id="steps" value="5" min="1" max="50">
+      </div>
+    </div>
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="width">Width</label>
+        <input type="number" id="width" value="1344">
+      </div>
+      <div class="form-group">
+        <label for="height">Height</label>
+        <input type="number" id="height" value="768">
+      </div>
+    </div>
+    <div class="grid-2">
+      <div class="form-group">
+        <label for="frames">Total Frames</label>
+        <input type="number" id="frames" value="124" min="1">
+        <small style="color:#6e6e73">Split across 4 GPUs automatically</small>
+      </div>
+      <div class="form-group">
+        <label for="fps">FPS</label>
+        <input type="number" id="fps" value="24" min="1" max="60">
+      </div>
+    </div>
+    <button type="submit" class="btn-primary" id="submitBtn">Generate Video</button>
+  </form>
+  <div class="spinner" id="spinner"></div>
+  <div id="alert"></div>
+</div>
+
+<div class="card job-result hidden" id="jobResult">
+  <h3 style="margin-top:0">Job Status</h3>
+  <p><strong>Job ID:</strong> <span id="jobId"></span></p>
+  <p><strong>Status:</strong> <span id="jobStatus" class="status-badge status-submitted">—</span></p>
+  <p><strong>Prompt:</strong> <span id="jobPrompt"></span></p>
+  <div id="jobDetails" style="margin-top:12px; font-size:13px; color:#6e6e73;"></div>
+  <div class="video-result" id="videoResult" style="margin-top:16px;"></div>
+</div>
+
+<script>
+const API_BASE = '';
+let currentJobId = null;
+let pollInterval = null;
+
+async function fetchWorkers() {
+  try {
+    const res = await fetch(`${API_BASE}/api/workers`);
+    const health = await res.json();
+    for (const gpuId of Object.keys(health)) {
+      const el = document.getElementById(`w${gpuId}`);
+      const h = health[gpuId];
+      el.textContent = h.healthy ? 'Healthy' : 'Unhealthy';
+      el.className = `status ${h.healthy ? 'status-healthy' : 'status-unhealthy'}`;
+    }
+  } catch (e) {
+    console.error('Worker check failed', e);
+  }
+}
+
+async function pollJob(jobId) {
+  try {
+    const res = await fetch(`${API_BASE}/api/jobs/${jobId}`);
+    const job = await res.json();
+
+    document.getElementById('jobId').textContent = job.id;
+    document.getElementById('jobStatus').textContent = job.status;
+    document.getElementById('jobStatus').className = `status-badge status-${job.status}`;
+    document.getElementById('jobPrompt').textContent = job.prompt;
+
+    const details = [];
+    if (job.workers) {
+      for (const [gpuId, w] of Object.entries(job.workers)) {
+        details.push(`GPU ${gpuId}: ${w.status} (${w.frame_count} frames, ${w.output_files.length} outputs)`);
+      }
+    }
+    if (job.error) details.push(`Error: ${job.error}`);
+    document.getElementById('jobDetails').textContent = details.join(' | ');
+
+    if (job.status === 'done') {
+      clearInterval(pollInterval);
+      document.getElementById('spinner').style.display = 'none';
+      document.getElementById('submitBtn').disabled = false;
+      showVideo(job);
+    } else if (job.status === 'failed') {
+      clearInterval(pollInterval);
+      document.getElementById('spinner').style.display = 'none';
+      document.getElementById('submitBtn').disabled = false;
+      document.getElementById('alert').innerHTML = `<div class="alert alert-error">Job failed: ${job.error}</div>`;
+    }
+  } catch (e) {
+    console.error('Poll failed', e);
+  }
+}
+
+function showVideo(job) {
+  const result = document.getElementById('jobResult');
+  result.classList.remove('hidden');
+
+  const videoDiv = document.getElementById('videoResult');
+  videoDiv.innerHTML = `
+    <video controls>
+      <source src="${API_BASE}/api/jobs/${job.id}/download" type="video/mp4">
+      Your browser does not support the video tag.
+    </video>
+    <br>
+    <a href="${API_BASE}/api/jobs/${job.id}/download" class="download-btn">Download MP4</a>
+  `;
+}
+
+document.getElementById('createForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const formData = new FormData(e.target);
+  const data = Object.fromEntries(formData.entries());
+
+  document.getElementById('submitBtn').disabled = true;
+  document.getElementById('spinner').style.display = 'block';
+  document.getElementById('alert').innerHTML = '';
+  document.getElementById('jobResult').classList.add('hidden');
+
+  try {
+    const res = await fetch(`${API_BASE}/api/jobs`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(data),
+    });
+    const result = await res.json();
+    if (!res.ok) throw new Error(result.error || 'Submission failed');
+
+    currentJobId = result.job_id;
+    document.getElementById('jobResult').classList.remove('hidden');
+    pollJob(currentJobId);
+    pollInterval = setInterval(() => pollJob(currentJobId), 3000);
+  } catch (err) {
+    document.getElementById('submitBtn').disabled = false;
+    document.getElementById('spinner').style.display = 'none';
+    document.getElementById('alert').innerHTML = `<div class="alert alert-error">${err.message}</div>`;
+  }
+});
+
+// Initial load
+fetchWorkers();
+setInterval(fetchWorkers, 10000);
+</script>
+
+</body>
+</html>
