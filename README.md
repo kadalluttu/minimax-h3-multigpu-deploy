@@ -17,8 +17,7 @@ Production deployment of **MiniMax-H3** (T2VA / FL2VA video generation) across 4
 7. [Variant Comparison](#variant-comparison)
 8. [Recommended Default](#recommended-default)
 9. [Troubleshooting](#troubleshooting)
-10. [MPS Conflict Resolution](#mps-conflict-resolution)
-11. [API Reference](#api-reference)
+10. [API Reference](#api-reference)
 12. [Example Prompts](#example-prompts)
 
 ---
@@ -75,7 +74,7 @@ Each worker runs ComfyUI with `--cuda-device <N>` (NOT `CUDA_VISIBLE_DEVICES`, w
 | GPUs 4–7 | Occupied by NIM stack (~44.5 GB each) |
 | CPU | 2× EPYC 9184X |
 | RAM | 1.5 TB |
-| Storage | `/gpfs/fs1` GPFS (7.4–7.7 TB free); root disk 76% full (do not use for weights) |
+| Storage | `/gpfs/fs1` GPFS (7.4–7.7 TB free) |
 | OS | Ubuntu 22.04.5 |
 | Driver | 595.99.02 |
 | CUDA | 13.2 (torch CUDA 13.0) |
@@ -303,55 +302,6 @@ python3 scripts/bench-t2v.py 8184 pruned_int8_convrot 5 examples/t2va-request.js
 
 ---
 
-## MPS Conflict Resolution
-
-On IBM_Dev, the NVIDIA MPS daemon (`nvidia-mps-gpu2.service`) is managed by systemd and keeps respawning, blocking CUDA on GPUs 1–3 with `CUDA_ERROR_MPS_RPC_FAILURE`.
-
-### Root cause
-The systemd service `nvidia-mps-gpu2.service` runs `nvidia-cuda-mps-control -d` as root, which respawns `nvidia-cuda-mps-server` on GPU 2. This MPS server intercepts CUDA calls and causes `invalid device ordinal` errors on GPUs 1–3 when workers try to initialize.
-
-### Fix
-
-```bash
-# 1. Stop and disable the service
-sudo systemctl stop nvidia-mps-gpu2.service
-sudo systemctl disable nvidia-mps-gpu2.service
-
-# 2. Prevent respawn by moving the service file
-sudo mv /etc/systemd/system/nvidia-mps-gpu2.service /etc/systemd/system/nvidia-mps-gpu2.service.disabled
-
-# 3. Reload systemd
-sudo systemctl daemon-reload
-
-# 4. Kill all MPS processes
-sudo pkill -9 -f nvidia-cuda-mps-control
-sudo pkill -9 -f nvidia-cuda-mps-server
-
-# 5. Reload the nvidia-uvm driver
-sudo rmmod nvidia-uvm 2>/dev/null || true
-sudo modprobe nvidia-uvm
-
-# 6. Verify
-ps aux | grep -i mps   # Should show no MPS processes
-nvidia-smi             # Should show all GPUs available
-```
-
-### Verification
-
-```bash
-source /gpfs/fs1/h3-phase0/venv-sgl/bin/activate
-python3 -c "
-import torch
-for i in range(torch.cuda.device_count()):
-    torch.cuda.set_device(i)
-    print(f'GPU {i}: {torch.cuda.get_device_name(i)} OK')
-"
-```
-
-All 8 GPUs should report OK.
-
----
-
 ## API Reference
 
 ### Send T2V prompt
@@ -439,10 +389,8 @@ ffmpeg -framerate 24 -i h3_output_%05d_.png -c:v libx264 -pix_fmt yuv420p output
 
 | Issue | Workaround |
 |-------|------------|
-| MPS daemon blocks GPUs 1–3 | Stop/disable `nvidia-mps-gpu2.service` (see above) |
 | `CUDA_VISIBLE_DEVICES` breaks GPUs 1–3 | Use `--cuda-device` flag instead |
 | SGLang TP=4 fails with `invalid device ordinal` | Use ComfyUI data-parallel instead |
-| Root disk 76% full | Keep all weights on `/gpfs/fs1` (GPFS) |
 | PyPI egress throttled (~200 KB/s) | Use `uv` for installs, pre-download weights |
 
 ---
