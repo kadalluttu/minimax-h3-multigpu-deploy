@@ -1,0 +1,11 @@
+{
+  "task": "t2v",
+  "prompt": "A cyberpunk neo-tokyo street at night, neon signs in Japanese and English, rain-slicked pavement reflecting colorful lights, people with umbrellas walking, holographic advertisements, cinematic atmosphere, highly detailed",
+  "conditions": [],
+  "target": {
+    "short_edge": 768,
+    "aspect_ratio": "16:9",
+    "duration_seconds": 5
+  },
+  "seed": 123
+}

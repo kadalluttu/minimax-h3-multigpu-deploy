@@ -1,0 +1,11 @@
+{
+  "task": "t2v",
+  "prompt": "A cinematic shot of a futuristic city skyline at sunset, with flying vehicles moving between towers, golden hour lighting, highly detailed, 8k",
+  "conditions": [],
+  "target": {
+    "short_edge": 768,
+    "aspect_ratio": "16:9",
+    "duration_seconds": 5
+  },
+  "seed": 42
+}
