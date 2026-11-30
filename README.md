@@ -2,7 +2,7 @@
 
 Production deployment of **MiniMax-H3** (T2VA / FL2VA video generation) across 4× NVIDIA L40S GPUs using ComfyUI data-parallel workers. Includes benchmark results across quantized variants, deployment scripts, and operational runbooks.
 
-> Host: `scalenode1` (IBM_Dev) — 8× NVIDIA L40S (48 GB each), GPUs 0–3 reserved for this platform, GPUs 4–7 occupied by NIM stack.
+> 8× NVIDIA L40S (48 GB each), GPUs 0–3 reserved for this platform, GPUs 4–7 occupied by NIM stack.
 
 ---
 
@@ -42,7 +42,7 @@ This repository deploys MiniMax-H3 video generation (T2VA/FL2VA) across 4 data-p
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                    IBM_Dev (scalenode1)                     │
+│                    MiniMax-H3 Platform                     │
 │  8× NVIDIA L40S  |  1.5 TB RAM  |  GPFS /gpfs/fs1           │
 ├──────────────┬──────────────┬──────────────┬──────────────┤
 │ GPU 0        │ GPU 1        │ GPU 2        │ GPU 3        │
@@ -70,8 +70,6 @@ Each worker runs ComfyUI with `--cuda-device <N>` (NOT `CUDA_VISIBLE_DEVICES`, w
 
 | Component | Specification |
 |-----------|---------------|
-| Host | `scalenode1` (172.21.8.31 / 192.168.1.131) |
-| SSH alias | `ibm-dev` (user: `hsukasdadi`, key: `~/.ssh/id_mypgx`) |
 | GPUs | 8× NVIDIA L40S, 46,068 MiB each |
 | GPUs 0–3 | Reserved for MiniMax-H3 platform |
 | GPUs 4–7 | Occupied by NIM stack (~44.5 GB each) |
