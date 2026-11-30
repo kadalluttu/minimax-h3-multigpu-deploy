@@ -241,8 +241,9 @@ def check_worker_health(gpu_id):
     if not w:
         return False
     try:
-        http_get(f"{w['url']}/", timeout=5)
-        return True
+        req = urllib.request.Request(f"{w['url']}/", method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status == 200
     except Exception:
         return False
 
