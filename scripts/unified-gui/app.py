@@ -410,9 +410,6 @@ def api_health():
     })
 
 
-@app.route("/api/jobs", methods=["POST"])
-def api_create_job():
-    """Submit a new generation job. Accepts JSON or form data."""
 @app.route("/api/jobs", methods=["GET"])
 def api_list_jobs():
     """List all jobs (queue visibility for human and agent)."""
