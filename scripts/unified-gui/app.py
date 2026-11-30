@@ -27,6 +27,14 @@ from flask import Flask, request, jsonify, render_template, send_from_directory
 
 # ── Configuration ────────────────────────────────────────────────────────────
 
+import sys
+import os as _os
+
+# Ensure the unified-gui package directory is on the path for stitcher import
+_sys_path = _os.path.dirname(_os.path.abspath(__file__))
+if _sys_path not in sys.path:
+    sys.path.insert(0, _sys_path)
+
 COMFYUI_DIR = "/gpfs/fs1/h3-phase0/ComfyUI"
 OUTPUT_DIR = "/gpfs/fs1/video/outputs"
 TEMP_DIR = "/gpfs/fs1/video/temp"
@@ -341,7 +349,7 @@ def run_job(job_id):
         update_job(job_id, status="stitching")
 
         # Stitch all chunks into a single MP4
-        from .stitcher import stitch_chunks
+        from stitcher import stitch_chunks
         mp4_path = stitch_chunks(job)
 
         update_job(
@@ -378,6 +386,55 @@ def api_workers():
     return jsonify(health)
 
 
+@app.route("/health")
+def api_health():
+    """Simple health check for monitoring."""
+    worker_health = {}
+    all_healthy = True
+    for gpu_id, w in WORKERS.items():
+        healthy = check_worker_health(gpu_id)
+        worker_health[gpu_id] = {"port": w["port"], "healthy": healthy}
+        if not healthy:
+            all_healthy = False
+    with jobs_lock:
+        job_count = len(jobs)
+        status_counts = {}
+        for job in jobs.values():
+            status_counts[job["status"]] = status_counts.get(job["status"], 0) + 1
+    return jsonify({
+        "status": "healthy" if all_healthy else "degraded",
+        "gui": "ok",
+        "workers": worker_health,
+        "jobs": job_count,
+        "status_counts": status_counts,
+    })
+
+
+@app.route("/api/jobs", methods=["POST"])
+def api_create_job():
+    """Submit a new generation job. Accepts JSON or form data."""
+@app.route("/api/jobs", methods=["GET"])
+def api_list_jobs():
+    """List all jobs (queue visibility for human and agent)."""
+    with jobs_lock:
+        job_list = []
+        for jid, job in jobs.items():
+            job_list.append({
+                "id": job["id"],
+                "status": job["status"],
+                "prompt": job["prompt"],
+                "variant": job["variant"],
+                "frames": job["frames"],
+                "created_at": job["created_at"],
+                "updated_at": job["updated_at"],
+                "output_mp4": job["output_mp4"],
+                "error": job["error"],
+            })
+    # Sort newest first
+    job_list.sort(key=lambda j: j["created_at"], reverse=True)
+    return jsonify({"jobs": job_list, "count": len(job_list)})
+
+
 @app.route("/api/jobs", methods=["POST"])
 def api_create_job():
     """Submit a new generation job. Accepts JSON or form data."""
@@ -404,7 +461,12 @@ def api_create_job():
     t = threading.Thread(target=run_job, args=(job_id,), daemon=True)
     t.start()
 
-    return jsonify({"job_id": job_id, "status": "submitted"})
+    return jsonify({
+        "job_id": job_id,
+        "status": "submitted",
+        "status_url": f"/api/jobs/{job_id}",
+        "download_url": f"/api/jobs/{job_id}/download",
+    })
 
 
 @app.route("/api/jobs/<job_id>")
