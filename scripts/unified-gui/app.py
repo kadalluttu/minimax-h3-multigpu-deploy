@@ -10,10 +10,15 @@ Usage:
     python3 scripts/unified-gui/app.py
 
 Endpoints:
-    GET  /              — unified web form (human creators)
-    POST /api/jobs      — submit a generation job (agents or form)
-    GET  /api/jobs/<id> — job status and result
-    GET  /api/workers   — health of all 4 ComfyUI workers
+    GET  /                    — unified web form (human creators)
+    POST /api/jobs            — submit a generation job (agents or form)
+    GET  /api/jobs/<id>       — job status and result
+    GET  /api/jobs            — list all jobs (queue visibility)
+    GET  /api/jobs/<id>/download — download the final MP4
+    POST /api/upload          — upload reference assets (Ref2VA)
+    GET  /api/uploads/<name>  — serve uploaded reference files
+    GET  /health              — health check for monitoring
+    GET  /api/workers         — health of all 4 ComfyUI workers
 """
 
 import json
@@ -21,25 +26,32 @@ import os
 import subprocess
 import threading
 import uuid
-from datetime import datetime, timezone
+import time
+import shutil
+import hashlib
+import urllib.request
+import urllib.error
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from flask import Flask, request, jsonify, render_template, send_from_directory
 
-# ── Configuration ────────────────────────────────────────────────────────────
+# ── Path setup ───────────────────────────────────────────────────────────────
 
 import sys
 import os as _os
 
-# Ensure the unified-gui package directory is on the path for stitcher import
 _sys_path = _os.path.dirname(_os.path.abspath(__file__))
 if _sys_path not in sys.path:
     sys.path.insert(0, _sys_path)
+
+# ── Configuration ────────────────────────────────────────────────────────────
 
 COMFYUI_DIR = "/gpfs/fs1/h3-phase0/ComfyUI"
 OUTPUT_DIR = "/gpfs/fs1/video/outputs"
 TEMP_DIR = "/gpfs/fs1/video/temp"
 LOG_DIR = "/gpfs/fs1/h3-phase0/logs"
 JOBS_DIR = "/gpfs/fs1/video/jobs"
+UPLOAD_DIR = "/gpfs/fs1/video/uploads"
 
 # 4 ComfyUI workers: GPU id -> (port, base URL)
 WORKERS = {
@@ -56,8 +68,17 @@ DEFAULT_HEIGHT = 768
 DEFAULT_FRAMES = 124
 DEFAULT_FPS = 24
 
+# API authentication: set H3_GUI_API_KEY to enable X-API-Key auth on mutating API routes
+API_KEY = os.environ.get("H3_GUI_API_KEY", "")
+
+# Job TTL in hours (default 24h). Set to 0 to disable automatic cleanup.
+JOB_TTL_HOURS = int(os.environ.get("H3_JOB_TTL_HOURS", "24"))
+
+# Webhook callback timeout in seconds
+CALLBACK_TIMEOUT = int(os.environ.get("H3_CALLBACK_TIMEOUT", "10"))
+
 # Ensure directories exist
-for d in [OUTPUT_DIR, TEMP_DIR, LOG_DIR, JOBS_DIR]:
+for d in [OUTPUT_DIR, TEMP_DIR, LOG_DIR, JOBS_DIR, UPLOAD_DIR]:
     os.makedirs(d, exist_ok=True)
 
 # ── In-memory job store ──────────────────────────────────────────────────────
@@ -72,7 +93,8 @@ def now_iso():
 
 def create_job(prompt_text, variant=DEFAULT_VARIANT, steps=DEFAULT_STEPS,
                width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT,
-               frames=DEFAULT_FRAMES, fps=DEFAULT_FPS):
+               frames=DEFAULT_FRAMES, fps=DEFAULT_FPS,
+               callback_url=None, reference_ids=None):
     """Create a new job entry and return its id."""
     job_id = str(uuid.uuid4())
     job = {
@@ -90,6 +112,8 @@ def create_job(prompt_text, variant=DEFAULT_VARIANT, steps=DEFAULT_STEPS,
         "workers": {},  # gpu_id -> worker job info
         "output_mp4": None,
         "error": None,
+        "callback_url": callback_url,
+        "reference_ids": reference_ids or [],
     }
     with jobs_lock:
         jobs[job_id] = job
@@ -106,6 +130,133 @@ def update_job(job_id, **fields):
         if job_id in jobs:
             jobs[job_id].update(fields)
             jobs[job_id]["updated_at"] = now_iso()
+
+
+# ── Job TTL / cleanup ────────────────────────────────────────────────────────
+
+def cleanup_old_jobs():
+    """Remove job records and output files older than JOB_TTL_HOURS.
+
+    Returns the number of jobs removed. Safe to call periodically.
+    """
+    if JOB_TTL_HOURS <= 0:
+        return 0
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=JOB_TTL_HOURS)
+    removed = 0
+    with jobs_lock:
+        expired = [
+            jid for jid, job in jobs.items()
+            if datetime.fromisoformat(job["created_at"]) < cutoff
+        ]
+        for jid in expired:
+            job = jobs[jid]
+            # Remove output MP4 if it exists on disk
+            mp4 = job.get("output_mp4")
+            if mp4 and os.path.exists(mp4):
+                try:
+                    os.remove(mp4)
+                except OSError:
+                    pass
+            # Remove reference uploads tied to this job
+            for ref_id in job.get("reference_ids", []):
+                meta_path = os.path.join(UPLOAD_DIR, f"{ref_id}.meta.json")
+                if os.path.exists(meta_path):
+                    try:
+                        with open(meta_path) as f:
+                            meta = json.load(f)
+                        saved = os.path.join(UPLOAD_DIR, meta.get("saved_as", ""))
+                        if os.path.exists(saved):
+                            os.remove(saved)
+                        os.remove(meta_path)
+                    except (OSError, json.JSONDecodeError, KeyError):
+                        pass
+            del jobs[jid]
+            removed += 1
+    return removed
+
+
+# ── Webhook / callback ───────────────────────────────────────────────────────
+
+def fire_webhook(job):
+    """POST a completion notification to the job's callback_url (fire and forget).
+
+    Runs in a background thread so webhook failures never affect the job.
+    """
+    callback_url = job.get("callback_url")
+    if not callback_url:
+        return
+
+    payload = {
+        "job_id": job["id"],
+        "status": job["status"],
+        "prompt": job["prompt"],
+        "output_mp4": job.get("output_mp4"),
+        "error": job.get("error"),
+        "updated_at": job.get("updated_at"),
+    }
+
+    def _post():
+        try:
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                callback_url,
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=CALLBACK_TIMEOUT) as resp:
+                resp.read()
+        except Exception:
+            # Fire and forget — never let webhook failures affect the job result
+            pass
+
+    threading.Thread(target=_post, daemon=True).start()
+
+
+# ── Worker communication ─────────────────────────────────────────────────────
+
+def http_post(url, data, timeout=30):
+    """POST JSON to a URL, return parsed JSON response."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(data).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def http_get(url, timeout=30):
+    """GET a URL, return parsed JSON response."""
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def check_worker_health(gpu_id):
+    """Check if a ComfyUI worker is reachable (HTTP status, not JSON parsing)."""
+    w = WORKERS.get(gpu_id)
+    if not w:
+        return False
+    try:
+        req = urllib.request.Request(f"{w['url']}/", method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def submit_to_worker(gpu_id, workflow, filename_prefix):
+    """Submit a workflow to a specific ComfyUI worker. Returns prompt_id."""
+    w = WORKERS[gpu_id]
+    resp = http_post(f"{w['url']}/prompt", {"prompt": workflow})
+    return resp.get("prompt_id")
+
+
+def get_worker_history(gpu_id, prompt_id):
+    """Get generation history from a worker."""
+    w = WORKERS[gpu_id]
+    return http_get(f"{w['url']}/history/{prompt_id}")
 
 
 # ── Workflow building ────────────────────────────────────────────────────────
@@ -211,56 +362,6 @@ def split_frames(total_frames, num_workers=4):
     return chunks
 
 
-# ── Worker communication ─────────────────────────────────────────────────────
-
-import urllib.request
-import urllib.error
-
-
-def http_post(url, data, timeout=30):
-    """POST JSON to a URL, return parsed JSON response."""
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(data).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def http_get(url, timeout=30):
-    """GET a URL, return parsed JSON response."""
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def check_worker_health(gpu_id):
-    """Check if a ComfyUI worker is reachable."""
-    w = WORKERS.get(gpu_id)
-    if not w:
-        return False
-    try:
-        req = urllib.request.Request(f"{w['url']}/", method="GET")
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status == 200
-    except Exception:
-        return False
-
-
-def submit_to_worker(gpu_id, workflow, filename_prefix):
-    """Submit a workflow to a specific ComfyUI worker. Returns prompt_id."""
-    w = WORKERS[gpu_id]
-    resp = http_post(f"{w['url']}/prompt", {"prompt": workflow})
-    return resp.get("prompt_id")
-
-
-def get_worker_history(gpu_id, prompt_id):
-    """Get generation history from a worker."""
-    w = WORKERS[gpu_id]
-    return http_get(f"{w['url']}/history/{prompt_id}")
-
-
 # ── Job orchestration ────────────────────────────────────────────────────────
 
 def run_job(job_id):
@@ -317,11 +418,9 @@ def run_job(job_id):
                 all_done = False
                 try:
                     hist = get_worker_history(gpu_id, winfo["prompt_id"])
-                    # ComfyUI history is keyed by prompt_id
                     if hist and winfo["prompt_id"] in hist:
                         entry = hist[winfo["prompt_id"]]
                         outputs = entry.get("outputs", {})
-                        # Collect output images
                         images = []
                         for node_id, node_output in outputs.items():
                             if "images" in node_output:
@@ -341,10 +440,7 @@ def run_job(job_id):
             if all_done:
                 break
 
-            # Sleep briefly before next poll
-            import time
             time.sleep(3)
-            # Reload job to get latest state
             job = get_job(job_id)
 
         update_job(job_id, status="stitching")
@@ -360,13 +456,39 @@ def run_job(job_id):
             updated_at=now_iso(),
         )
 
+        # Fire webhook on completion (done or failed)
+        fire_webhook(get_job(job_id))
+
     except Exception as e:
         update_job(job_id, status="failed", error=str(e), updated_at=now_iso())
+        fire_webhook(get_job(job_id))
 
 
 # ── Flask app ────────────────────────────────────────────────────────────────
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
+
+
+@app.before_request
+def require_api_key():
+    """Require X-API-Key header on mutating API routes when H3_GUI_API_KEY is set.
+
+    Exempt: the web form, /health, /api/workers, GET /api/jobs (list),
+    and GET /api/uploads/<filename> (serving reference files).
+    """
+    if not API_KEY:
+        return  # auth disabled when no key configured
+    path = request.path
+    if not path.startswith("/api/"):
+        return
+    # Exempt read-only health/list/serve endpoints
+    if request.method == "GET" and path in ("/api/workers", "/api/jobs"):
+        return
+    if path.startswith("/api/uploads/"):
+        return
+    key = request.headers.get("X-API-Key", "")
+    if not key or key != API_KEY:
+        return jsonify({"error": "unauthorized"}), 401
 
 
 @app.route("/")
@@ -375,21 +497,10 @@ def index():
     return render_template("index.html", workers=WORKERS)
 
 
-@app.route("/api/workers")
-def api_workers():
-    """Health check for all 4 ComfyUI workers."""
-    health = {}
-    for gpu_id, w in WORKERS.items():
-        health[gpu_id] = {
-            "port": w["port"],
-            "healthy": check_worker_health(gpu_id),
-        }
-    return jsonify(health)
-
-
 @app.route("/health")
 def api_health():
-    """Simple health check for monitoring."""
+    """Simple health check for monitoring. Runs TTL cleanup on each call."""
+    cleanup_old_jobs()
     worker_health = {}
     all_healthy = True
     for gpu_id, w in WORKERS.items():
@@ -409,6 +520,18 @@ def api_health():
         "jobs": job_count,
         "status_counts": status_counts,
     })
+
+
+@app.route("/api/workers")
+def api_workers():
+    """Health check for all 4 ComfyUI workers."""
+    health = {}
+    for gpu_id, w in WORKERS.items():
+        health[gpu_id] = {
+            "port": w["port"],
+            "healthy": check_worker_health(gpu_id),
+        }
+    return jsonify(health)
 
 
 @app.route("/api/jobs", methods=["GET"])
@@ -433,6 +556,59 @@ def api_list_jobs():
     return jsonify({"jobs": job_list, "count": len(job_list)})
 
 
+def _safe_filename(name):
+    """Make a filename safe for storage."""
+    return "".join(c if c.isalnum() or c in "._-" else "_" for c in name)
+
+
+@app.route("/api/upload", methods=["POST"])
+def api_upload():
+    """Upload a reference asset (image/video/audio) for Ref2VA.
+
+    Accepts multipart/form-data with a ``file`` field. Returns a
+    ``reference_id`` and serve ``url`` that can be passed to
+    ``POST /api/jobs`` via the ``reference_ids`` field.
+    """
+    if "file" not in request.files:
+        return jsonify({"error": "no file part"}), 400
+    file = request.files["file"]
+    if file.filename == "":
+        return jsonify({"error": "no selected file"}), 400
+
+    reference_id = str(uuid.uuid4())
+    original_name = file.filename
+    safe_name = f"{reference_id}_{_safe_filename(original_name)}"
+    save_path = os.path.join(UPLOAD_DIR, safe_name)
+    file.save(save_path)
+
+    # Sidecar metadata for cleanup and reference
+    meta = {
+        "reference_id": reference_id,
+        "original_filename": original_name,
+        "saved_as": safe_name,
+        "size": os.path.getsize(save_path),
+        "uploaded_at": now_iso(),
+    }
+    meta_path = save_path + ".meta.json"
+    with open(meta_path, "w") as f:
+        json.dump(meta, f)
+
+    return jsonify({
+        "reference_id": reference_id,
+        "filename": safe_name,
+        "original_filename": original_name,
+        "url": f"/api/uploads/{safe_name}",
+        "path": save_path,
+        "size": meta["size"],
+    })
+
+
+@app.route("/api/uploads/<filename>")
+def api_uploaded_file(filename):
+    """Serve an uploaded reference file."""
+    return send_from_directory(UPLOAD_DIR, filename, as_attachment=False)
+
+
 @app.route("/api/jobs", methods=["POST"])
 def api_create_job():
     """Submit a new generation job. Accepts JSON or form data."""
@@ -445,6 +621,11 @@ def api_create_job():
     if not prompt_text:
         return jsonify({"error": "prompt is required"}), 400
 
+    callback_url = data.get("callback_url", "") or None
+    reference_ids = data.get("reference_ids", [])
+    if isinstance(reference_ids, str):
+        reference_ids = [reference_ids]
+
     job_id = create_job(
         prompt_text=prompt_text,
         variant=data.get("variant", DEFAULT_VARIANT),
@@ -453,6 +634,8 @@ def api_create_job():
         height=int(data.get("height", DEFAULT_HEIGHT)),
         frames=int(data.get("frames", DEFAULT_FRAMES)),
         fps=int(data.get("fps", DEFAULT_FPS)),
+        callback_url=callback_url,
+        reference_ids=reference_ids,
     )
 
     # Start orchestration in background thread
